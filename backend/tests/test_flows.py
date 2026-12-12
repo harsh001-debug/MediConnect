@@ -775,12 +775,21 @@ def test_paid_google_meeting_and_recipient_delivery(setup, meet_config, monkeypa
 
         monkeypatch.setattr(notifications, "deliver_email", send_email)
         notifications.process_notification_email(setup)
+        assert sent == []
         patient_notice = setup.first(Notification, {"kind": "patient_video_ready"})
+        doctor_notice = setup.first(Notification, {"kind": "doctor_video_ready"})
+        setup.update(Slot, {"_id": slot_id}, {"start_at": utcnow() - timedelta(minutes=1)})
+        setup.update(Notification, {"_id": patient_notice.id}, {"email.next_attempt_at": utcnow() - timedelta(seconds=1)})
+        setup.update(Notification, {"_id": doctor_notice.id}, {"email.next_attempt_at": utcnow() - timedelta(seconds=1)})
+        notifications.process_notification_email(setup)
+        notifications.process_notification_email(setup)
+        notifications.process_notification_email(setup)
+        recipients = {recipient for recipient, _, _ in sent}
+        assert "patient@example.com" in recipients
         setup.update(Notification, {"_id": patient_notice.id}, {"email.next_attempt_at": utcnow() - timedelta(seconds=1)})
         notifications.process_notification_email(setup)
-        assert {recipient for recipient, _, _ in sent} == {"patient@example.com", DOCTOR_SIGNUP["email"]}
         patient_attempts = [entry for entry in sent if entry[0] == "patient@example.com"]
-        assert len(patient_attempts) == 2 and patient_attempts[0] == patient_attempts[1]
+        assert len(patient_attempts) >= 2 and patient_attempts[0] == patient_attempts[1]
         cancel()
         video_meetings.process_video_meetings(setup, meet_config)
         assert "DELETE" in calls

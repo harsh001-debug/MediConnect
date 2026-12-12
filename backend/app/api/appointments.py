@@ -272,7 +272,8 @@ def reconcile_capture(db: MongoStore, order_id: str, payment_id: str, amount_pai
         tx.update(PaymentAttempt, {"_id": attempt.id},
                   {"status": "captured", "razorpay_payment_id": payment_id, "next_check_at": None})
         video_meetings.queue(tx, current, now)
-        add_notice(tx, current.patient_id, "booking_confirmed", "Your appointment was confirmed.", appointment_id=current.id)
+        add_notice(tx, current.patient_id, "booking_confirmed", "Your appointment was confirmed.",
+               appointment_id=current.id, force_email=True)
         has_prescription = prescriptions.share_draft(tx, current, now)
         notice = ("A new appointment has been booked. Open the appointment to see the attached prescription."
                   if has_prescription else "A new appointment has been booked.")

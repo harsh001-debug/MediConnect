@@ -74,11 +74,10 @@ async def lifespan(_app: FastAPI):
             tasks.append(asyncio.create_task(prescription_loop()))
         if os.getenv("PRESCRIPTIONS_ENABLED") == "1" and not prescription_settings():
             logging.getLogger(__name__).warning("Prescription uploads are disabled because configuration is incomplete.")
-        if email_enabled():
-            if email_configured():
-                tasks.append(asyncio.create_task(notification_email_loop()))
-            else:
-                logging.getLogger(__name__).warning("Notification email is enabled but the email provider is not configured.")
+        if email_configured():
+            tasks.append(asyncio.create_task(notification_email_loop()))
+        elif email_enabled():
+            logging.getLogger(__name__).warning("Notification email is enabled but the email provider is not configured.")
         calendar_config = google_calendar.settings()
         if calendar_config:
             tasks.append(asyncio.create_task(video_meeting_loop(calendar_config)))

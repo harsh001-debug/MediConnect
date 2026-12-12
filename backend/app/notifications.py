@@ -10,7 +10,7 @@ from fastapi import HTTPException
 
 from .contact_verification import deliver_email, email_configured
 from .db import MongoStore, as_utc, utcnow
-from .models import Appointment, Notification, NotificationEmail, Slot, User, VideoMeeting
+from .models import Appointment, DoctorProfile, Notification, NotificationEmail, Slot, User, VideoMeeting
 
 log = logging.getLogger(__name__)
 EMAIL_SUBJECT = "You have a MediConnect update"
@@ -70,6 +70,44 @@ def video_notice_details(db: MongoStore, notice: Notification) -> tuple[str, Slo
     return None
 
 
+def _meeting_link(item: Appointment, meeting: VideoMeeting | None) -> str | None:
+    if item.mode != "online":
+        return None
+    if item.room_name:
+        return f"https://meet.jit.si/{item.room_name}"
+    if meeting and meeting.status == "ready" and meeting.url:
+        return meeting.url
+    return None
+
+
+def booking_confirmation_message(db: MongoStore, notice: Notification, body: str) -> str:
+    item = db.get(Appointment, notice.appointment_id) if notice.appointment_id else None
+    if not item:
+        return f"{body}\n\nSign in to MediConnect for details."
+    slot = db.get(Slot, item.slot_id)
+    doctor = db.get(User, item.doctor_id)
+    profile = db.get(DoctorProfile, item.doctor_id)
+    meeting = db.get(VideoMeeting, item.id)
+    lines = [body, "", f"Confirmation Receipt: MC-{item.id}", f"Appointment ID: {item.id}"]
+    if doctor:
+        lines.append(f"Doctor: {doctor.full_name}")
+    lines.append(f"Mode: {item.mode.title()}")
+    if slot:
+        india = timezone(timedelta(hours=5, minutes=30))
+        start = as_utc(slot.start_at).astimezone(india).strftime("%d %b %Y, %I:%M %p")
+        end = as_utc(slot.end_at).astimezone(india).strftime("%I:%M %p")
+        lines.append(f"Schedule: {start} - {end} IST")
+    lines.append(f"Consultation Fee: INR {item.amount_paise // 100}")
+    if item.mode == "clinic" and profile:
+        lines.append(f"Clinic: {profile.clinic_name}")
+        lines.append(f"Address: {profile.clinic_address}")
+    if item.mode == "online":
+        lines.append("Google Meet Link: It will be shared with you at the scheduled appointment time.")
+    lines.append("")
+    lines.append("Sign in to MediConnect for details.")
+    return "\n".join(lines)
+
+
 def _retryable(error: Exception) -> bool:
     if isinstance(error, httpx.HTTPStatusError):
         status = error.response.status_code
@@ -104,7 +142,17 @@ def _deliver_notice(db: MongoStore, notice: Notification, lease: str) -> dict:
         return {}
     subject = EMAIL_SUBJECT
     message = f"{body}\n\nSign in to MediConnect for details."
+    if notice.kind == "booking_confirmed":
+        subject = "Your MediConnect appointment is confirmed"
+        message = booking_confirmation_message(db, notice, body)
     if video_notice:
+        item = db.get(Appointment, notice.appointment_id) if notice.appointment_id else None
+        slot = db.get(Slot, item.slot_id) if item else None
+        if not item or not slot:
+            return {"email.status": "skipped"}
+        start = as_utc(slot.start_at)
+        if now < start:
+            return {"email.next_attempt_at": min(start, deadline)}
         details = video_notice_details(db, notice)
         if not details:
             return {"email.status": "skipped"}
@@ -128,7 +176,7 @@ def _deliver_notice(db: MongoStore, notice: Notification, lease: str) -> dict:
 
 
 def process_notification_email(db: MongoStore, *, limit: int = 10) -> None:
-    if not email_enabled() or not email_configured():
+    if not email_configured():
         return
     now = utcnow()
     due = {"email.status": "queued", "email.next_attempt_at": {"$lte": now},

@@ -8,9 +8,9 @@ from fastapi import Response
 from fastapi.testclient import TestClient
 
 from app import notifications, payments, refunds
-from app.db import MongoStore, ensure_indexes, get_store, utcnow
+from app.db import MongoStore, as_utc, ensure_indexes, get_store, utcnow
 from app.main import app
-from app.models import Appointment, Notification, Refund, User
+from app.models import Appointment, DoctorProfile, Notification, Refund, Slot, User, VideoMeeting
 from app.security import COOKIE_NAME, issue_session
 
 
@@ -146,6 +146,115 @@ def test_email_respects_active_leases_and_expires_unverified_jobs(db, monkeypatc
     notifications.process_notification_email(db)
     assert calls == [verified.email]
     assert db.get(Notification, leased.id).email["lease_token"] is None
+
+
+def test_booking_confirmation_email_includes_details_and_meeting_link_when_forced(db, monkeypatch):
+    monkeypatch.setenv("OTP_EMAIL_PROVIDER", "resend")
+    monkeypatch.setenv("RESEND_API_KEY", "fictional-key")
+    monkeypatch.setenv("OTP_EMAIL_FROM", "MediConnect <sender@example.com>")
+    doctor = db.insert(User(email="doctor@example.com", full_name="Dr Demo", phone="9999999998", password_hash="unused",
+                            role="doctor", email_verified_at=utcnow(), phone_verified_at=utcnow()))
+    patient = db.insert(User(email="patient@example.com", full_name="Demo Patient", phone="9999999999", password_hash="unused",
+                             role="patient", email_verified_at=utcnow(), phone_verified_at=utcnow()))
+    db.insert(DoctorProfile(user_id=doctor.id, council="NMC", registration_number="REG123", registration_date=utcnow().date(),
+                            qualifications="MBBS", specialty="General Medicine", experience_years=8,
+                            clinic_name="Demo Clinic", clinic_address="1 Main Street", city="Kolkata",
+                            clinic_fee_paise=60000, online_fee_paise=50000, verification_status="published"))
+    slot = db.insert(Slot(doctor_id=doctor.id, mode="online", start_at=utcnow() + timedelta(days=1),
+                          end_at=utcnow() + timedelta(days=1, minutes=30), status="booked"))
+    item = db.insert(Appointment(slot_id=slot.id, doctor_id=doctor.id, patient_id=patient.id, mode="online",
+                                 amount_paise=50000, hold_expires_at=utcnow(), status="confirmed",
+                                 room_name="MediConnect-demo-room"))
+    notifications.add_notice(db, patient.id, "booking_confirmed", "Your appointment was confirmed.",
+                             appointment_id=item.id, force_email=True)
+    notice = db.first(Notification, {"appointment_id": item.id})
+    sent = []
+
+    def fake_deliver(recipient, subject, message, *, idempotency_key):
+        sent.append((recipient, subject, message, idempotency_key))
+
+    monkeypatch.setattr(notifications, "deliver_email", fake_deliver)
+    notifications.process_notification_email(db)
+    assert len(sent) == 1
+    recipient, subject, message, key = sent[0]
+    assert recipient == patient.email
+    assert subject == "Your MediConnect appointment is confirmed"
+    assert "Confirmation Receipt: MC-" in message
+    assert "Appointment ID:" in message
+    assert "Doctor: Dr Demo" in message
+    assert "Mode: Online" in message
+    assert "Consultation Fee: INR 500" in message
+    assert "Google Meet Link: It will be shared with you at the scheduled appointment time." in message
+    assert "https://meet.jit.si/MediConnect-demo-room" not in message
+    assert key == f"notification-{notice.email['key']}"
+    assert db.get(Notification, notice.id).email["status"] == "sent"
+
+
+def test_clinic_confirmation_email_contains_receipt_without_meeting_link(db, monkeypatch):
+    monkeypatch.setenv("OTP_EMAIL_PROVIDER", "resend")
+    monkeypatch.setenv("RESEND_API_KEY", "fictional-key")
+    monkeypatch.setenv("OTP_EMAIL_FROM", "MediConnect <sender@example.com>")
+    doctor = db.insert(User(email="doctor2@example.com", full_name="Dr Clinic", phone="9999999988", password_hash="unused",
+                            role="doctor", email_verified_at=utcnow(), phone_verified_at=utcnow()))
+    patient = db.insert(User(email="patient2@example.com", full_name="Clinic Patient", phone="9999999977", password_hash="unused",
+                             role="patient", email_verified_at=utcnow(), phone_verified_at=utcnow()))
+    db.insert(DoctorProfile(user_id=doctor.id, council="NMC", registration_number="REG456", registration_date=utcnow().date(),
+                            qualifications="MBBS", specialty="General Medicine", experience_years=6,
+                            clinic_name="City Clinic", clinic_address="22 Health Road", city="Kolkata",
+                            clinic_fee_paise=80000, online_fee_paise=70000, verification_status="published"))
+    slot = db.insert(Slot(doctor_id=doctor.id, mode="clinic", start_at=utcnow() + timedelta(days=1),
+                          end_at=utcnow() + timedelta(days=1, minutes=30), status="booked"))
+    item = db.insert(Appointment(slot_id=slot.id, doctor_id=doctor.id, patient_id=patient.id, mode="clinic",
+                                 amount_paise=80000, hold_expires_at=utcnow(), status="confirmed"))
+    notifications.add_notice(db, patient.id, "booking_confirmed", "Your appointment was confirmed.",
+                             appointment_id=item.id, force_email=True)
+    sent = []
+    monkeypatch.setattr(notifications, "deliver_email",
+                        lambda recipient, subject, message, *, idempotency_key: sent.append((recipient, subject, message)))
+    notifications.process_notification_email(db)
+    assert len(sent) == 1
+    _, _, message = sent[0]
+    assert "Confirmation Receipt: MC-" in message
+    assert "Mode: Clinic" in message
+    assert "Clinic: City Clinic" in message
+    assert "Google Meet Link:" not in message
+
+
+def test_video_link_email_waits_until_slot_start(db, monkeypatch):
+    monkeypatch.setenv("OTP_EMAIL_PROVIDER", "resend")
+    monkeypatch.setenv("RESEND_API_KEY", "fictional-key")
+    monkeypatch.setenv("OTP_EMAIL_FROM", "MediConnect <sender@example.com>")
+    now = utcnow()
+    monkeypatch.setattr(notifications, "utcnow", lambda: now)
+    doctor = db.insert(User(email="doctor3@example.com", full_name="Dr Video", phone="9999999966", password_hash="unused",
+                            role="doctor", email_verified_at=now, phone_verified_at=now))
+    patient = db.insert(User(email="patient3@example.com", full_name="Video Patient", phone="9999999955", password_hash="unused",
+                             role="patient", email_verified_at=now, phone_verified_at=now))
+    slot = db.insert(Slot(doctor_id=doctor.id, mode="online", start_at=now + timedelta(minutes=45),
+                          end_at=now + timedelta(minutes=75), status="booked"))
+    item = db.insert(Appointment(slot_id=slot.id, doctor_id=doctor.id, patient_id=patient.id, mode="online",
+                                 amount_paise=50000, hold_expires_at=now, status="confirmed"))
+    db.insert(VideoMeeting(appointment_id=item.id, doctor_id=doctor.id, event_id="evt-1", status="ready",
+                           url="https://meet.google.com/abc-defg-hij"))
+    notifications.add_notice(db, patient.id, "patient_video_ready", "Your Google Meet link is ready.",
+                             appointment_id=item.id, force_email=True)
+    notice = db.first(Notification, {"user_id": patient.id, "kind": "patient_video_ready"})
+    sent = []
+    monkeypatch.setattr(notifications, "deliver_email",
+                        lambda recipient, subject, message, *, idempotency_key: sent.append((recipient, subject, message)))
+
+    notifications.process_notification_email(db)
+    assert sent == []
+    waiting = db.get(Notification, notice.id)
+    assert waiting.email["status"] == "queued"
+    scheduled = as_utc(waiting.email["next_attempt_at"])
+    expected = as_utc(slot.start_at)
+    assert abs((scheduled - expected).total_seconds()) < 1
+
+    now = as_utc(slot.start_at)
+    notifications.process_notification_email(db)
+    assert len(sent) == 1
+    assert "https://meet.google.com/abc-defg-hij" in sent[0][2]
 
 
 @pytest.mark.parametrize("provider_status, kind", [("processed", "refund_processed"), ("failed", "refund_needs_review")])
