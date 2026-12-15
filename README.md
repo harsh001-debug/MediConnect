@@ -12,7 +12,7 @@
   <a href="#website-architecture">Website</a> ·
   <a href="#database-architecture">Database</a> ·
   <a href="#run-a-fresh-clone-locally">Local setup</a> ·
-  <a href="#project-team">Project team</a>
+  <a href="#project-team">Project team member</a>
 </p>
 
 ![MediConnect home page with the Doctor finder open beside the specialty and city search](docs/doctor-finder.png)
