@@ -3,7 +3,7 @@
 </h1>
 
 <p align="center">
-  Compare doctors, fees and available times. Book a clinic visit or a video consultation.
+  Compare doctors, fees and available times, Book a clinic visit or a video consultation.
 </p>
 
 <p align="center">
